@@ -1,0 +1,263 @@
+---
+# =============================================================================
+# 11_montar_nas_nfs.yml — Monta el NAS por NFS, SOLO LECTURA, en
+#                         /mnt/nasDepInfo/PruebaRapidosX3   (aulas IF01–IF04)
+# =============================================================================
+# El NAS (TrueNAS) tiene una pata en cada aula: 10.0.X.253, donde X es la
+# subred del aula (IF01 = 16, IF02 = 13, IF03 = 10, IF04 = 22, según
+# macs.csv). El playbook NO usa una tabla aula -> subred: saca X del tercer
+# octeto de la IP de cada equipo.
+#
+# - Solo lectura (ro) en TODOS los equipos, alumnos y profesor. Para
+#   escribir en el NAS se sigue usando smb://10.0.X.253/pruebarapidosx3.
+# - El NAS lo gestiona otro profesor y su exportación está abierta (*): el
+#   solo lectura lo garantiza la opción "ro" del montaje (un usuario sin
+#   sudo no puede quitarla). El playbook lo comprueba al final.
+# - Mismo esquema de carpetas que el aula de distancia: /mnt/nasDepInfo es
+#   una carpeta local y el NAS se monta en la subcarpeta PruebaRapidosX3.
+#
+# Lanzamiento (piloto primero):
+#   ansible-playbook -i inventarios/if03.ini playbooks/11_montar_nas_nfs.yml \
+#       -u ansible-admin --limit IF03-21
+# Aula completa: el mismo comando sin --limit. Quitarlo: -e nas_desmontar=true
+#
+# Variables (todas opcionales):
+#   nas_export      ruta NFS exportada por el NAS. Por defecto
+#                   /mnt/DiscosRapidos/PruebaRapidosX3 (de "showmount -e").
+#                   Distingue mayúsculas y NO es el nombre del recurso SMB.
+#   nas_subred      fuerza la X (p. ej. 10) en vez de deducirla de la IP
+#   nas_nfs_vers    p. ej. 4.2 o 3. Vacío = negociar (el NAS acepta 4.2)
+#   nas_nombre_nemo etiqueta en la barra lateral de Nemo (por defecto "NAS")
+#   nas_desmontar   true = desmonta y quita la línea de /etc/fstab
+# =============================================================================
+
+- name: Montar el NAS por NFS (solo lectura) en /mnt/nasDepInfo/<exportación>
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    nas_export: /mnt/DiscosRapidos/PruebaRapidosX3
+    nas_base: /mnt/nasDepInfo
+    nas_punto_montaje: "{{ nas_base }}/{{ nas_export | basename }}"
+    nas_nfs_vers: ""
+    nas_nombre_nemo: NAS
+    nas_desmontar: false
+
+  tasks:
+    # ------------------------------------------------------------ comprobaciones
+    - name: Comprobar nas_export
+      ansible.builtin.assert:
+        that:
+          - nas_export is string
+          - nas_export.startswith('/')
+          - nas_export | basename | length > 0
+        fail_msg: >-
+          nas_export debe ser una ruta absoluta sin "/" final, p. ej.
+          /mnt/DiscosRapidos/PruebaRapidosX3 (compruébala con showmount -e 10.0.X.253)
+      run_once: true
+      delegate_to: localhost
+      become: false
+
+    - name: Calcular la IP del NAS para la subred de este equipo
+      ansible.builtin.set_fact:
+        nas_x: "{{ nas_subred if nas_subred is defined else (ansible_default_ipv4.address | default('0.0.0.0')).split('.')[2] }}"
+
+    - name: Comprobar que el equipo está en una red de aula (10.0.X.0/24)
+      ansible.builtin.assert:
+        that:
+          - nas_subred is defined or (ansible_default_ipv4.address | default('')).startswith('10.0.')
+          - nas_x | string is match('^[0-9]{1,3}$')
+          - nas_x | int <= 254
+        fail_msg: >-
+          No se puede deducir la subred: la IP principal de este equipo es
+          "{{ ansible_default_ipv4.address | default('desconocida') }}".
+          Pasa -e nas_subred=NN si es correcto montar el NAS aquí.
+
+    - name: Fijar la IP del NAS
+      ansible.builtin.set_fact:
+        nas_ip: "10.0.{{ nas_x | int }}.253"
+
+    - name: Calcular el nombre de la unidad automount de systemd
+      ansible.builtin.command: systemd-escape -p --suffix=automount {{ nas_punto_montaje }}
+      register: nas_escape
+      changed_when: false
+      check_mode: false
+
+    - name: Guardar el nombre de la unidad
+      ansible.builtin.set_fact:
+        nas_unidad_automount: "{{ nas_escape.stdout }}"
+
+    - name: Mostrar qué se va a hacer
+      ansible.builtin.debug:
+        msg: >-
+          {{ 'DESMONTAR' if nas_desmontar | bool else 'MONTAR (solo lectura)' }}:
+          {{ nas_ip }}:{{ nas_export }} -> {{ nas_punto_montaje }}
+          [unidad {{ nas_unidad_automount }}]
+
+    # ------------------------------------------------------------ desmontar
+    - name: Desmontar y quitar de /etc/fstab (nas_desmontar=true)
+      when: nas_desmontar | bool
+      block:
+        - name: Parar el automount (también desmonta el NAS)
+          ansible.builtin.systemd:
+            name: "{{ nas_unidad_automount }}"
+            state: stopped
+          failed_when: false
+
+        # state=absent quita la línea de fstab, desmonta y borra la carpeta
+        # del punto de montaje; /mnt/nasDepInfo se conserva.
+        - name: Quitar la entrada de /etc/fstab
+          ansible.posix.mount:
+            path: "{{ nas_punto_montaje }}"
+            state: absent
+
+        - name: Recargar systemd
+          ansible.builtin.systemd:
+            daemon_reload: true
+
+        - name: Fin para este equipo
+          ansible.builtin.meta: end_host
+
+    # ------------------------------------------------------------ montar
+    - name: Instalar el cliente NFS
+      ansible.builtin.apt:
+        name: nfs-common
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        lock_timeout: 180      # por si están corriendo las actualizaciones automáticas
+
+    - name: Comprobar que el NAS responde por NFS (puerto 2049)
+      block:
+        - name: Esperar al puerto 2049 del NAS
+          ansible.builtin.wait_for:
+            host: "{{ nas_ip }}"
+            port: 2049
+            timeout: 5
+          check_mode: false     # solo comprueba, no cambia nada
+      rescue:
+        - name: Avisar si el NAS no responde por NFS
+          ansible.builtin.fail:
+            msg: >-
+              {{ nas_ip }} no responde en el puerto 2049 (NFS). Comprueba que el
+              NAS está encendido y que esta aula le llega (ping {{ nas_ip }}).
+
+    - name: Crear la carpeta base
+      ansible.builtin.file:
+        path: "{{ nas_base }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Al relanzar el playbook, en el punto de montaje ya hay algo montado
+    # (el automount o el propio NFS en ro): aplicarle owner/mode fallaría con
+    # "Read-only file system". Mismo problema y arreglo que el rol clienteNAS
+    # del aula de distancia (Ubuntu/ansible/roles/clienteNAS, 05/06/2026).
+    - name: Ver si el punto de montaje ya tiene algo montado
+      ansible.builtin.command: mountpoint -q {{ nas_punto_montaje }}
+      register: nas_mp
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Crear el punto de montaje (solo si no hay nada montado)
+      ansible.builtin.file:
+        path: "{{ nas_punto_montaje }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: nas_mp.rc != 0
+
+    # Opciones (en UNA línea: partirla con >- metía espacios, ver comparte-aula):
+    #  ro                           -> solo lectura
+    #  soft,timeo=50,retrans=2      -> si el NAS cae, error en unos 30 s
+    #                                  (5+10+15) en vez de dejar Nemo colgado;
+    #                                  seguro al ser solo lectura
+    #  _netdev,nofail               -> el arranque no espera ni falla si el NAS
+    #                                  no responde
+    #  x-systemd.automount          -> monta al primer acceso, no al arrancar
+    #  x-systemd.idle-timeout=600   -> desmonta tras 10 min sin uso
+    #  x-systemd.mount-timeout=15   -> plazo máximo para cada intento de montaje
+    #  x-gvfs-show,x-gvfs-name=...  -> aparece en la barra lateral de Nemo
+    - name: Añadir la entrada a /etc/fstab
+      ansible.posix.mount:
+        path: "{{ nas_punto_montaje }}"
+        src: "{{ nas_ip }}:{{ nas_export }}"
+        fstype: nfs
+        opts: "ro,{{ ('nfsvers=' ~ nas_nfs_vers ~ ',') if nas_nfs_vers | string | length > 0 else '' }}soft,timeo=50,retrans=2,_netdev,nofail,x-systemd.automount,x-systemd.idle-timeout=600,x-systemd.mount-timeout=15,x-gvfs-show,x-gvfs-name={{ nas_nombre_nemo }}"
+        dump: "0"
+        passno: "0"
+        state: present
+      register: fstab_nas
+
+    - name: Si cambió la entrada, desmontar la versión anterior
+      ansible.builtin.command: umount -l {{ nas_punto_montaje }}
+      when: fstab_nas.changed
+      register: nas_umount
+      changed_when: nas_umount.rc == 0
+      failed_when: false
+
+    - name: Recargar systemd y activar el automount
+      ansible.builtin.systemd:
+        name: "{{ nas_unidad_automount }}"
+        daemon_reload: true
+        state: "{{ 'restarted' if fstab_nas.changed else 'started' }}"
+      # Con --check en un equipo nuevo la unidad aún no existe: no es un error.
+      ignore_errors: "{{ ansible_check_mode }}"
+
+    # ------------------------------------------------------------ verificación
+    # No se ejecuta con --check (no hay nada montado que comprobar).
+    - name: Verificar el montaje
+      when: not ansible_check_mode
+      block:
+        - name: Acceder a la carpeta (dispara el automontaje)
+          ansible.builtin.command: ls {{ nas_punto_montaje }}
+          register: nas_ls
+          changed_when: false
+          failed_when: false
+
+        - name: Leer con qué opciones ha quedado montado el NAS
+          ansible.builtin.command: findmnt -n -t nfs,nfs4 -o OPTIONS -M {{ nas_punto_montaje }}
+          register: nas_findmnt
+          changed_when: false
+          failed_when: false
+
+        - name: Parar si el NAS no ha llegado a montarse
+          ansible.builtin.fail:
+            msg: >-
+              El NAS no está montado en {{ nas_punto_montaje }}.
+              ls: {{ nas_ls.stderr | default('') }}.
+              Revisa "journalctl -u {{ nas_unidad_automount }}" en el equipo.
+          when: nas_ls.rc != 0 or nas_findmnt.rc != 0 or nas_findmnt.stdout | length == 0
+
+        - name: Parar si el montaje no es de solo lectura
+          ansible.builtin.fail:
+            msg: "¡Montado SIN 'ro'! Opciones: {{ nas_findmnt.stdout }}"
+          when: nas_findmnt.stdout.split(',')[0] != 'ro'
+
+        # Doble comprobación real: intentar escribir (como root).
+        - name: Intentar escribir en el NAS
+          ansible.builtin.shell: |
+            if touch {{ nas_punto_montaje }}/.prueba_escritura_ansible 2>/dev/null; then
+              rm -f {{ nas_punto_montaje }}/.prueba_escritura_ansible; echo ESCRIBE
+            else
+              echo SOLO-LECTURA
+            fi
+          register: nas_escritura
+          changed_when: false
+
+        - name: Parar si se puede escribir
+          ansible.builtin.fail:
+            msg: "¡Se ha podido escribir en el NAS! Revisa la línea de /etc/fstab."
+          when: nas_escritura.stdout == 'ESCRIBE'
+
+        - name: Resultado
+          ansible.builtin.debug:
+            msg:
+              - "Montado en {{ nas_punto_montaje }} desde {{ nas_ip }}"
+              - "Opciones: {{ nas_findmnt.stdout }}"
+              - "Escritura: {{ nas_escritura.stdout }}"
+              - "Contenido: {{ nas_ls.stdout_lines | join(', ') }}"
